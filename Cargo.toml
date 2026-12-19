@@ -1,0 +1,97 @@
+[package]
+name = "vereteno"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Telegram WebSocket bridge (MTProto proxy) library and CLI"
+keywords = ["telegram", "mtproto", "websocket", "proxy", "async"]
+categories = ["network-programming", "command-line-utilities"]
+
+[lib]
+name = "vereteno"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vereteno"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = [
+    "cli",
+    "fake-tls",
+    "cloudflare",
+    "http2",
+]
+
+# Command-line application and its runtime requirements.
+cli = [
+    "dep:clap",
+    "dep:tracing-subscriber",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+]
+
+fake-tls = []
+cloudflare = []
+
+http2 = [
+    "cloudflare",
+    "dep:bytes",
+    "dep:h2",
+    "dep:http",
+]
+
+[dependencies]
+# Async runtime.
+tokio = { version = "1", features = [
+    "rt",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+    "macros",
+] }
+
+# Diagnostics and error handling.
+thiserror = "2"
+tracing = "0.1"
+
+# Cryptographic primitives and encoding.
+aes = "0.8"
+ctr = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+base64 = "0.22"
+
+# TLS.
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+] }
+
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "tls12",
+    "std",
+] }
+
+webpki-roots = "0.26"
+
+# Optional CLI dependencies.
+clap = { version = "4", features = ["derive"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+# Optional HTTP dependencies.
+bytes = { version = "1", optional = true }
+h2 = { version = "0.4", optional = true }
+http = { version = "1", optional = true }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
