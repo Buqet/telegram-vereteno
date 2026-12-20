@@ -27,6 +27,17 @@ pub struct Config {
     pub proxy_protocol: bool,
     pub tcp_fallback: bool,
     pub verbose: bool,
+    /// Port of the Telegram DC WebSocket endpoint. `None` = 443. Meant for
+    /// tests and debugging against a local stand-in for Telegram.
+    pub ws_port: Option<u16>,
+    /// Use TLS towards the DC WebSocket endpoints (`true` in production).
+    pub ws_tls: bool,
+    /// Direct datacenter addresses for the TCP fallback (production DCs).
+    pub dc_fallback_ips: BTreeMap<i32, Ipv4Addr>,
+    /// Direct datacenter addresses for the TCP fallback (test DCs).
+    pub dc_fallback_test_ips: BTreeMap<i32, Ipv4Addr>,
+    /// Port of the TCP fallback connection.
+    pub tcp_fallback_port: u16,
 }
 
 impl Default for Config {
@@ -52,6 +63,11 @@ impl Default for Config {
             proxy_protocol: false,
             tcp_fallback: true,
             verbose: false,
+            ws_port: None,
+            ws_tls: true,
+            dc_fallback_ips: crate::dc::default_dc_ips().clone(),
+            dc_fallback_test_ips: crate::dc::test_dc_ips().clone(),
+            tcp_fallback_port: crate::dc::TCP_PORT,
         }
     }
 }
@@ -99,6 +115,11 @@ impl std::fmt::Debug for Config {
             .field("proxy_protocol", &self.proxy_protocol)
             .field("tcp_fallback", &self.tcp_fallback)
             .field("verbose", &self.verbose)
+            .field("ws_port", &self.ws_port)
+            .field("ws_tls", &self.ws_tls)
+            .field("dc_fallback_ips", &self.dc_fallback_ips)
+            .field("dc_fallback_test_ips", &self.dc_fallback_test_ips)
+            .field("tcp_fallback_port", &self.tcp_fallback_port)
             .finish()
     }
 }
@@ -110,6 +131,16 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         assert!(Config::default().validate().is_ok());
+    }
+
+    #[test]
+    fn default_fallback_tables_cover_every_datacenter() {
+        let cfg = Config::default();
+        for dc in [1, 2, 3, 4, 5, 203] {
+            assert!(cfg.dc_fallback_ips.contains_key(&dc), "DC{dc}");
+        }
+        assert!(cfg.dc_fallback_test_ips.contains_key(&2));
+        assert_eq!(cfg.tcp_fallback_port, 443);
     }
 
     #[test]

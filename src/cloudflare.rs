@@ -107,6 +107,8 @@ impl CloudflareWsEndpoint {
             sni: Some(&self.host),
             path: &self.path,
             secure: true,
+            port: None,
+            buffer_bytes: 0,
             timeout,
         })
         .await

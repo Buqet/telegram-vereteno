@@ -7,12 +7,12 @@ use std::io;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-    Chain, ReadHalf, WriteHalf,
+    ReadBuf, ReadHalf, WriteHalf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -248,7 +248,7 @@ impl<S: AsyncStream> WebSocket<S> {
         let (read, write) = tokio::io::split(self.io.into_inner());
         let sink = WsSink::new(write, self.closed);
         let rx = WsReceiver {
-            io: BufReader::new(Cursor::new(leftover).chain(read)),
+            io: BufReader::new(Prefixed::new(leftover, read)),
             sink: sink.clone(),
             frag: self.frag,
         };
@@ -257,9 +257,45 @@ impl<S: AsyncStream> WebSocket<S> {
 }
 
 type WsSplit<S> = (
-    WsReceiver<Chain<Cursor<Vec<u8>>, ReadHalf<S>>, WriteHalf<S>>,
+    WsReceiver<Prefixed<ReadHalf<S>>, WriteHalf<S>>,
     WsSink<WriteHalf<S>>,
 );
+
+/// Yields `prefix` first, then reads from `inner`.
+///
+/// Stands in for `tokio::io::Chain`, which older tokio releases do not
+/// re-export, so the crate builds with any tokio 1.x the manifest allows.
+pub struct Prefixed<R> {
+    prefix: Cursor<Vec<u8>>,
+    inner: R,
+}
+
+impl<R> Prefixed<R> {
+    pub(crate) fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix: Cursor::new(prefix),
+            inner,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Prefixed<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let len = self.prefix.get_ref().len();
+        if pos < len {
+            let n = (len - pos).min(buf.remaining());
+            buf.put_slice(&self.prefix.get_ref()[pos..pos + n]);
+            self.prefix.set_position((pos + n) as u64);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
 
 fn mask_key() -> [u8; 4] {
     thread_rng().gen()
@@ -388,6 +424,10 @@ pub struct ConnectOptions<'a> {
     pub sni: Option<&'a str>,
     pub path: &'a str,
     pub secure: bool,
+    /// TCP port. `None` = 443 with TLS, 80 without.
+    pub port: Option<u16>,
+    /// Socket buffer size in bytes; `0` keeps the OS defaults.
+    pub buffer_bytes: usize,
     pub timeout: Duration,
 }
 
@@ -437,7 +477,16 @@ impl ServerCertVerifier for ChainOnlyVerifier {
     }
 }
 
+/// Shared client config: built once per kind, as loading the root store on
+/// every connection is wasted work.
 pub(crate) fn tls_config(check_name: bool) -> Arc<rustls::ClientConfig> {
+    static STRICT: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static FRONTING: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cell = if check_name { &STRICT } else { &FRONTING };
+    Arc::clone(cell.get_or_init(|| build_tls_config(check_name)))
+}
+
+fn build_tls_config(check_name: bool) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let roots = Arc::new(roots);
@@ -470,14 +519,14 @@ pub(crate) fn tls_config(check_name: bool) -> Arc<rustls::ClientConfig> {
 pub async fn connect(
     opts: &ConnectOptions<'_>,
 ) -> Result<WebSocket<Box<dyn AsyncStream>>, WsError> {
-    let port: u16 = if opts.secure { 443 } else { 80 };
+    let port: u16 = opts.port.unwrap_or(if opts.secure { 443 } else { 80 });
     let tcp = tokio::time::timeout(
         opts.timeout.min(Duration::from_secs(10)),
         TcpStream::connect((opts.connect_host, port)),
     )
     .await
     .map_err(|_| WsError::Timeout)??;
-    tcp.set_nodelay(true)?;
+    crate::net::tune_socket(&tcp, opts.buffer_bytes);
 
     let stream: Box<dyn AsyncStream> = if opts.secure {
         let sni = opts.sni.unwrap_or(opts.domain).to_string();
@@ -670,6 +719,25 @@ mod tests {
         let frame = read_frame(&mut ws.io).await.unwrap();
         assert_eq!(frame.opcode, OP_PING);
         assert_eq!(frame.payload, b"hi");
+    }
+
+    #[tokio::test]
+    async fn prefixed_reads_prefix_then_inner() {
+        let mut r = Prefixed::new(b"abc".to_vec(), &b"defg"[..]);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"abcdefg");
+    }
+
+    #[tokio::test]
+    async fn prefixed_respects_small_buffers() {
+        let mut r = Prefixed::new(b"abc".to_vec(), &b"d"[..]);
+        let mut one = [0u8; 2];
+        assert_eq!(r.read(&mut one).await.unwrap(), 2);
+        assert_eq!(&one, b"ab");
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"cd");
     }
 
     #[test]

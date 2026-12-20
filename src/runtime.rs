@@ -1,17 +1,24 @@
 use crate::config::{decode_hex, Config};
 use crate::dc::TcpTargets;
+use crate::fallback::Fallback;
+use crate::net::{tune_socket, NetOpts};
 use crate::pool::WsPool;
 use crate::server::{handle_client, ServerCtx};
-use crate::stats::RuntimeStats;
+use crate::stats::Counters;
 #[cfg(test)]
 use crate::Error;
 use crate::{ConfigError, Stats};
 use rand::{thread_rng, Rng};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+
+const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Breathing room after a failed `accept` (e.g. out of file descriptors).
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 #[must_use = "keep the handle alive or call stop().await"]
 pub struct Handle {
@@ -20,7 +27,7 @@ pub struct Handle {
     links: Vec<String>,
     shutdown: oneshot::Sender<()>,
     listener_task: JoinHandle<()>,
-    stats: Arc<RuntimeStats>,
+    counters: Arc<Counters>,
 }
 
 impl Handle {
@@ -37,9 +44,13 @@ impl Handle {
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats.snapshot()
+        self.counters.snapshot()
     }
 
+    /// Stop accepting, abort every live session, close the WebSocket pool
+    /// and wait until all of it has wound down. The listening port is free
+    /// again when this returns. Dropping the handle does the same, just
+    /// without waiting.
     pub async fn stop(self) {
         let _ = self.shutdown.send(());
 
@@ -73,7 +84,18 @@ pub async fn start(cfg: Config) -> crate::Result<Handle> {
     let listener = TcpListener::bind((cfg.host, cfg.port)).await?;
     let local_addr = listener.local_addr()?;
 
-    let pool = WsPool::new(cfg.pool_size, cfg.dc_redirects.clone());
+    let net = NetOpts {
+        buffer_bytes: cfg.buffer_kb.saturating_mul(1024),
+        ws_port: cfg.ws_port,
+        ws_tls: cfg.ws_tls,
+    };
+    let counters = Arc::new(Counters::default());
+    let pool = WsPool::with_net(
+        cfg.pool_size,
+        cfg.dc_redirects.clone(),
+        net,
+        Arc::clone(&counters),
+    );
     pool.spawn_maintenance();
     pool.warmup(cfg.force_test_dc);
 
@@ -84,35 +106,51 @@ pub async fn start(cfg: Config) -> crate::Result<Handle> {
         force_test_dc: cfg.force_test_dc,
         fake_tls_domain: cfg.fake_tls_domain.clone(),
         proxy_protocol: cfg.proxy_protocol,
-        tcp_targets: cfg.tcp_fallback.then(TcpTargets::official),
+        fallback: Fallback::new(cfg.tcp_fallback.then(|| {
+            TcpTargets::from_ips(
+                &cfg.dc_fallback_ips,
+                &cfg.dc_fallback_test_ips,
+                cfg.tcp_fallback_port,
+            )
+        })),
+        net,
+        stats: Arc::clone(&counters),
     });
     let links = build_links(&cfg, local_addr, &secret_hex);
 
     let (tx, mut rx) = oneshot::channel::<()>();
-    let stats = Arc::new(RuntimeStats::default());
-    let listener_stats = Arc::clone(&stats);
-
+    let stats_counters = Arc::clone(&counters);
     let listener_task = tokio::spawn(async move {
+        let mut sessions = JoinSet::new();
+        let mut stats_tick = tokio::time::interval(STATS_LOG_INTERVAL);
+        // The first tick completes immediately; skip it.
+        stats_tick.tick().await;
         loop {
             tokio::select! {
                 // Both an explicit signal and a dropped sender request shutdown.
                 _ = &mut rx => break,
+                _ = stats_tick.tick() => {
+                    tracing::info!("stats: {}", stats_counters.snapshot().summary());
+                }
+                // Reap finished sessions so the set does not grow forever.
+                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((stream, addr)) => {
+                        tune_socket(&stream, net.buffer_bytes);
                         let ctx = Arc::clone(&server);
-                        let registration = listener_stats.connection();
-                        tokio::spawn(async move {
-                            let _registration = registration;
-                            handle_client(stream, ctx, addr.to_string()).await;
-                        });
+                        sessions.spawn(handle_client(stream, ctx, addr.to_string()));
                     }
-                    Err(e) => tracing::warn!("accept failed: {e}"),
+                    Err(e) => {
+                        tracing::warn!("accept failed: {e}");
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    }
                 },
             }
         }
 
         drop(listener);
-        server.pool.stop();
+        server.pool.close();
+        sessions.shutdown().await;
     });
 
     Ok(Handle {
@@ -121,7 +159,7 @@ pub async fn start(cfg: Config) -> crate::Result<Handle> {
         links,
         shutdown: tx,
         listener_task,
-        stats,
+        counters,
     })
 }
 
@@ -182,7 +220,7 @@ mod tests {
         let snapshot = handle.stats();
 
         assert_eq!(snapshot, Stats::default());
-        assert!(!snapshot.byte_counters_available());
+        assert!(snapshot.byte_counters_available());
 
         timeout(STEP, handle.stop())
             .await

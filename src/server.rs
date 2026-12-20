@@ -1,12 +1,15 @@
-use crate::bridge::{bridge_tcp, bridge_ws, Framing, MsgSplitter, WsRelay};
-use crate::dc::{ws_domains, TcpTargets, WS_PATH, WS_PATH_TEST};
+use crate::bridge::{bridge_ws, Framing, MsgSplitter, WsRelay};
+use crate::dc::{ws_domains, WS_PATH, WS_PATH_TEST};
+use crate::fallback::{self, Fallback, Target};
 use crate::mtproto::{
     build_crypto_ctx, generate_relay_init, parse_client_init, PROTO_TAG_ABRIDGED,
 };
+use crate::net::NetOpts;
 use crate::pool::{Conn, FailureTally, PoolKey, WsFailure, WsPool};
+use crate::stats::{inc, Counters};
 use crate::ws::{self, ConnectOptions};
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(feature = "fake-tls", test))]
@@ -27,10 +30,13 @@ pub struct ServerCtx {
     pub force_test_dc: bool,
     pub fake_tls_domain: Option<String>,
     pub proxy_protocol: bool,
-    pub tcp_targets: Option<TcpTargets>,
+    pub fallback: Fallback,
+    pub net: NetOpts,
+    pub stats: Arc<Counters>,
 }
 
 pub async fn handle_client(stream: TcpStream, ctx: Arc<ServerCtx>, peer: String) {
+    let _active = ctx.stats.session_started();
     if let Err(e) = serve(stream, &ctx, &peer).await {
         tracing::debug!("[{peer}] session ended: {e}");
     }
@@ -130,6 +136,7 @@ async fn serve_fake_tls(
     let rec_len = u16::from_be_bytes([header[3], header[4]]) as usize;
     if rec_len > MAX_HELLO_RECORD {
         tracing::debug!("[{peer}] oversized TLS record, masking");
+        inc(&ctx.stats.connections_masked);
         let _ = proxy_to_masking_domain(stream, &header, domain).await;
         return Ok(());
     }
@@ -155,6 +162,7 @@ async fn serve_fake_tls(
     };
     let Some(v) = verified else {
         tracing::debug!("[{peer}] Fake-TLS verification failed, masking to {domain}");
+        inc(&ctx.stats.connections_masked);
         let _ = proxy_to_masking_domain(stream, &hello, domain).await;
         return Ok(());
     };
@@ -184,6 +192,7 @@ where
     let init = match parse_client_init(&handshake, &ctx.secret) {
         Some(init) => init,
         None => {
+            inc(&ctx.stats.connections_bad);
             tracing::warn!("[{peer}] bad handshake (wrong secret or protocol)");
             drain(&mut stream).await;
             return Ok(());
@@ -217,30 +226,32 @@ where
     let crypto = build_crypto_ctx(&init.prekey_and_iv, &ctx.secret, &relay_init);
 
     if let Some(relay) = acquire_ws(ctx, key, &relay_init, peer, &label).await {
-        return bridge_ws(stream, relay, crypto, MsgSplitter::new(framing))
-            .await
-            .map_err(|e| e.to_string());
+        inc(&ctx.stats.connections_ws);
+        return bridge_ws(
+            stream,
+            relay,
+            crypto,
+            MsgSplitter::new(framing),
+            Arc::clone(&ctx.stats),
+        )
+        .await
+        .map_err(|e| e.to_string());
     }
 
-    let Some(addr) = ctx
-        .tcp_targets
-        .as_ref()
-        .and_then(|targets| targets.get(dc, is_test))
-    else {
-        tracing::warn!("[{peer}] {label} no route (WebSocket unavailable, no TCP target)");
-        return Ok(());
+    tracing::info!("[{peer}] {label} WebSocket unavailable -> fallback");
+    let target = Target {
+        peer,
+        label: &label,
+        dc,
+        is_test,
+        is_media: init.is_media,
+        framing,
     };
-    let remote = match connect_tcp(addr).await {
-        Ok(remote) => remote,
-        Err(e) => {
-            tracing::warn!("[{peer}] {label} TCP fallback to {addr} failed: {e}");
-            return Ok(());
-        }
-    };
-    tracing::info!("[{peer}] {label} -> TCP fallback {addr}");
-    bridge_tcp(stream, remote, &relay_init, crypto)
-        .await
-        .map_err(|e| e.to_string())
+    match fallback::run(ctx, stream, &relay_init, crypto, &target).await? {
+        true => tracing::info!("[{peer}] {label} fallback closed"),
+        false => tracing::warn!("[{peer}] {label} no fallback available"),
+    }
+    Ok(())
 }
 
 async fn acquire_ws(
@@ -302,7 +313,9 @@ async fn direct_connect(ctx: &ServerCtx, key: PoolKey) -> Result<Conn, WsFailure
             domain: &domain,
             sni: None,
             path,
-            secure: true,
+            secure: ctx.net.ws_tls,
+            port: ctx.net.ws_port,
+            buffer_bytes: ctx.net.buffer_bytes,
             timeout: DIRECT_CONNECT_TIMEOUT,
         };
         match ws::connect(&opts).await {
@@ -314,15 +327,6 @@ async fn direct_connect(ctx: &ServerCtx, key: PoolKey) -> Result<Conn, WsFailure
         }
     }
     Err(tally.verdict())
-}
-
-async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, String> {
-    let stream = timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "connect timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    Ok(stream)
 }
 
 async fn drain<C: AsyncRead + Unpin>(stream: &mut C) {
@@ -343,6 +347,8 @@ async fn drain<C: AsyncRead + Unpin>(stream: &mut C) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dc::TcpTargets;
+    use std::net::SocketAddr;
     use crate::mtproto::testutil::{dc_ciphers, test_client};
     use crate::mtproto::PROTO_TAG_INTERMEDIATE;
     use crate::ws::testutil::{ws_pair, ws_pair_failing_writes};
@@ -365,7 +371,9 @@ mod tests {
             force_test_dc: false,
             fake_tls_domain: None,
             proxy_protocol: false,
-            tcp_targets,
+            fallback: Fallback::new(tcp_targets),
+            net: NetOpts::default(),
+            stats: Arc::default(),
         }
     }
 

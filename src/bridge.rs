@@ -1,10 +1,11 @@
 use crate::mtproto::CryptoCtx;
 use crate::pool::Conn;
-use crate::ws::{AsyncStream, WsError, WsReceiver, WsSink};
+use crate::stats::{add, Counters};
+use crate::ws::{AsyncStream, Prefixed, WsError, WsReceiver, WsSink};
 use ctr::cipher::StreamCipher;
-use std::io::{self, Cursor};
+use std::io;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Chain, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Notify;
 
 const READ_BUF: usize = 64 * 1024;
@@ -28,6 +29,14 @@ impl MsgSplitter {
             cipher_buf: Vec::new(),
             plain_buf: Vec::new(),
             disabled: false,
+        }
+    }
+
+    /// A splitter that never splits: every chunk becomes one frame.
+    pub fn disabled() -> Self {
+        Self {
+            disabled: true,
+            ..Self::new(Framing::Intermediate)
         }
     }
 
@@ -126,7 +135,7 @@ impl MsgSplitter {
 }
 
 type DynStream = Box<dyn AsyncStream>;
-type RelayRx = WsReceiver<Chain<Cursor<Vec<u8>>, ReadHalf<DynStream>>, WriteHalf<DynStream>>;
+type RelayRx = WsReceiver<Prefixed<ReadHalf<DynStream>>, WriteHalf<DynStream>>;
 type RelayTx = WsSink<WriteHalf<DynStream>>;
 
 pub struct WsRelay {
@@ -147,6 +156,7 @@ pub async fn bridge_ws<C>(
     relay: WsRelay,
     crypto: CryptoCtx,
     mut splitter: MsgSplitter,
+    stats: Arc<Counters>,
 ) -> Result<(), WsError>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -164,6 +174,8 @@ where
     // or writing to the client fails, there is no useful upstream route left.
     let stop_upstream = Arc::new(Notify::new());
     let stop_upstream_for_down = stop_upstream.clone();
+    let up_stats = Arc::clone(&stats);
+    let down_stats = stats;
 
     let up = async move {
         let up_tx = tx;
@@ -184,6 +196,7 @@ where
                 }
             };
 
+            add(&up_stats.bytes_up, n);
             let mut plain = buf[..n].to_vec();
             clt_dec.apply_keystream(&mut plain);
             let mut cipher = plain.clone();
@@ -227,6 +240,7 @@ where
                 }
             };
 
+            add(&down_stats.bytes_down, data.len());
             let mut plain = data;
             tg_dec.apply_keystream(&mut plain);
             clt_enc.apply_keystream(&mut plain);
@@ -247,6 +261,7 @@ pub async fn bridge_tcp<C, T>(
     remote: T,
     init: &[u8],
     crypto: CryptoCtx,
+    stats: Arc<Counters>,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -265,6 +280,8 @@ where
     let abort_down = Arc::new(Notify::new());
     let abort_up_for_down = abort_up.clone();
     let abort_down_for_up = abort_down.clone();
+    let up_stats = Arc::clone(&stats);
+    let down_stats = stats;
 
     remote_wr.write_all(init).await?;
     remote_wr.flush().await?;
@@ -290,6 +307,7 @@ where
                 }
             };
 
+            add(&up_stats.bytes_up, n);
             clt_dec.apply_keystream(&mut buf[..n]);
             tg_enc.apply_keystream(&mut buf[..n]);
 
@@ -331,6 +349,7 @@ where
                 }
             };
 
+            add(&down_stats.bytes_down, n);
             tg_dec.apply_keystream(&mut buf[..n]);
             clt_enc.apply_keystream(&mut buf[..n]);
 
@@ -368,6 +387,14 @@ mod tests {
     use tokio::io::duplex;
     use tokio::time::timeout;
 
+    #[test]
+    fn disabled_splitter_passes_every_chunk_through() {
+        let mut splitter = MsgSplitter::disabled();
+        let chunk = vec![1u8, 2, 3, 4, 5];
+        assert_eq!(splitter.split(&chunk, &chunk), vec![chunk.clone()]);
+        assert!(splitter.flush().is_none());
+    }
+
     #[tokio::test]
     async fn tcp_bridge_reencrypts_both_ways() {
         let secret = [7u8; 16];
@@ -380,7 +407,14 @@ mod tests {
         let (proxy_dc_side, mut dc_io) = duplex(8192);
         let init = relay_init.to_vec();
         let task = tokio::spawn(async move {
-            bridge_tcp(proxy_client_side, proxy_dc_side, &init, crypto).await
+            bridge_tcp(
+                proxy_client_side,
+                proxy_dc_side,
+                &init,
+                crypto,
+                Arc::default(),
+            )
+            .await
         });
 
         // The DC first sees the relay init verbatim.

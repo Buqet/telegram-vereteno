@@ -1,4 +1,6 @@
 use crate::dc::{ws_domains, WS_PATH, WS_PATH_TEST};
+use crate::net::NetOpts;
+use crate::stats::{inc, Counters};
 use crate::ws::{self, AsyncStream, ConnectOptions, WebSocket, WsError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -66,10 +68,14 @@ struct Bucket {
 struct Inner {
     pool_size: usize,
     dc_targets: BTreeMap<i32, Ipv4Addr>,
+    net: NetOpts,
+    stats: Arc<Counters>,
     buckets: Mutex<HashMap<PoolKey, Bucket>>,
     blocked: Mutex<HashMap<PoolKey, Instant>>,
     fronting_first: AtomicBool,
     maintenance_shutdown: watch::Sender<bool>,
+    /// Set by `close`: no more refills, `get` yields nothing.
+    closed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -83,21 +89,36 @@ fn is_stale(conn: &mut Conn, created: Instant, now: Instant) -> bool {
 
 impl WsPool {
     pub fn new(pool_size: usize, dc_targets: BTreeMap<i32, Ipv4Addr>) -> Self {
+        Self::with_net(pool_size, dc_targets, NetOpts::default(), Arc::default())
+    }
+
+    pub fn with_net(
+        pool_size: usize,
+        dc_targets: BTreeMap<i32, Ipv4Addr>,
+        net: NetOpts,
+        stats: Arc<Counters>,
+    ) -> Self {
         let (maintenance_shutdown, _) = watch::channel(false);
         Self {
             inner: Arc::new(Inner {
                 pool_size,
                 dc_targets,
+                net,
+                stats,
                 buckets: Mutex::new(HashMap::new()),
                 blocked: Mutex::new(HashMap::new()),
                 fronting_first: AtomicBool::new(false),
                 maintenance_shutdown,
+                closed: AtomicBool::new(false),
             }),
         }
     }
 
     pub fn get(&self, key: PoolKey) -> Option<Conn> {
-        if self.inner.pool_size == 0 || !self.inner.dc_targets.contains_key(&key.dc) {
+        if self.is_closed()
+            || self.inner.pool_size == 0
+            || !self.inner.dc_targets.contains_key(&key.dc)
+        {
             return None;
         }
         let now = Instant::now();
@@ -113,6 +134,11 @@ impl WsPool {
             }
             found
         };
+        inc(if conn.is_some() {
+            &self.inner.stats.pool_hits
+        } else {
+            &self.inner.stats.pool_misses
+        });
         self.schedule_refill(key);
         conn
     }
@@ -207,8 +233,21 @@ impl WsPool {
             .push_back((conn, Instant::now()));
     }
 
+    /// Drop all idle connections; refills may start again afterwards.
     pub fn clear(&self) {
         self.inner.buckets.lock().unwrap().clear();
+    }
+
+    /// Shut the pool down for good: stop maintenance, drop idle connections,
+    /// and discard whatever in-flight refills still produce.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.stop();
+        self.clear();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Relaxed)
     }
 
     fn rotate(&self) {
@@ -234,6 +273,9 @@ impl WsPool {
     }
 
     fn schedule_refill(&self, key: PoolKey) {
+        if self.is_closed() {
+            return;
+        }
         let ip = match self.inner.dc_targets.get(&key.dc) {
             Some(ip) => *ip,
             None => return,
@@ -293,6 +335,9 @@ impl WsPool {
         let mut map = self.inner.buckets.lock().unwrap();
         let bucket = map.entry(key).or_default();
         bucket.refilling = false;
+        if self.is_closed() {
+            return;
+        }
         if !connected.is_empty() {
             bucket.failures = 0;
             bucket.refill_after = None;
@@ -331,7 +376,9 @@ impl WsPool {
                     domain: &domain,
                     sni: fronted.then_some(FRONT_SNI),
                     path,
-                    secure: true,
+                    secure: self.inner.net.ws_tls,
+                    port: self.inner.net.ws_port,
+                    buffer_bytes: self.inner.net.buffer_bytes,
                     timeout: if fronted {
                         FRONT_TIMEOUT
                     } else {
@@ -340,10 +387,14 @@ impl WsPool {
                 };
                 match ws::connect(&opts).await {
                     Ok(conn) => {
+                        if fronted {
+                            inc(&self.inner.stats.connections_fronting);
+                        }
                         self.inner.fronting_first.store(fronted, Ordering::Relaxed);
                         return Ok(conn);
                     }
                     Err(e) => {
+                        inc(&self.inner.stats.ws_errors);
                         tracing::debug!(
                             "WS pool connect {domain}{path} via {ip_str} (fronting={fronted}): {e}"
                         );
@@ -458,6 +509,18 @@ mod tests {
         pool.rotate();
         let idle = pool.inner.buckets.lock().unwrap()[&key()].idle.len();
         assert_eq!(idle, 1);
+    }
+
+    #[tokio::test]
+    async fn closed_pool_hands_out_nothing_and_stays_empty() {
+        let pool = pool_with_dc2();
+        let (conn, _server) = ws_pair().await;
+        pool.push_idle(key(), conn);
+        pool.close();
+        assert!(pool.is_closed());
+        assert!(pool.get(key()).is_none());
+        pool.warmup(false);
+        assert!(pool.inner.buckets.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

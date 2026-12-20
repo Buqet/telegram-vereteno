@@ -44,14 +44,23 @@ pub struct TcpTargets {
 
 impl TcpTargets {
     pub fn official() -> Self {
+        Self::from_ips(default_dc_ips(), test_dc_ips(), TCP_PORT)
+    }
+
+    /// Build the tables from per-DC addresses, all on the same `port`.
+    pub fn from_ips(
+        prod: &BTreeMap<i32, Ipv4Addr>,
+        test: &BTreeMap<i32, Ipv4Addr>,
+        port: u16,
+    ) -> Self {
         let map = |src: &BTreeMap<i32, Ipv4Addr>| {
             src.iter()
-                .map(|(dc, ip)| (*dc, SocketAddr::from((*ip, TCP_PORT))))
+                .map(|(dc, ip)| (*dc, SocketAddr::from((*ip, port))))
                 .collect()
         };
         Self {
-            prod: map(default_dc_ips()),
-            test: map(test_dc_ips()),
+            prod: map(prod),
+            test: map(test),
         }
     }
 
@@ -95,6 +104,14 @@ mod tests {
             Some("91.105.192.100:443".parse().unwrap())
         );
         assert_eq!(t.get(2, true), Some("149.154.167.40:443".parse().unwrap()));
+    }
+
+    #[test]
+    fn tcp_targets_from_ips_use_the_given_port() {
+        let prod = BTreeMap::from([(7, Ipv4Addr::new(192, 0, 2, 7))]);
+        let t = TcpTargets::from_ips(&prod, &BTreeMap::new(), 8443);
+        assert_eq!(t.get(7, false), Some("192.0.2.7:8443".parse().unwrap()));
+        assert_eq!(t.get(7, true), None);
     }
 
     #[test]
