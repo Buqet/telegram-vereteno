@@ -33,6 +33,7 @@ impl MsgSplitter {
     }
 
     /// A splitter that never splits: every chunk becomes one frame.
+    #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
             disabled: true,

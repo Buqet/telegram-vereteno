@@ -43,6 +43,7 @@ pub struct TcpTargets {
 }
 
 impl TcpTargets {
+    #[cfg(test)]
     pub fn official() -> Self {
         Self::from_ips(default_dc_ips(), test_dc_ips(), TCP_PORT)
     }
@@ -64,6 +65,7 @@ impl TcpTargets {
         }
     }
 
+    #[cfg(test)]
     pub fn new(prod: BTreeMap<i32, SocketAddr>, test: BTreeMap<i32, SocketAddr>) -> Self {
         Self { prod, test }
     }

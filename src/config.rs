@@ -1,31 +1,82 @@
+//! Runtime configuration, shared defaults and input validation.
+//!
+//! Construct a [`Config`] using its default implementation and override
+//! only the values required by the embedding application.
+//!
+//! Validation checks selected configuration invariants. It does not
+//! guarantee that a listener can be bound or that external services
+//! are reachable.
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
+/// Default listener address: IPv4 loopback.
 pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+/// Default listener port.
 pub const DEFAULT_PORT: u16 = 1443;
 
+/// Default configured buffer size, in KiB.
 pub const DEFAULT_BUFFER_KB: usize = 256;
 
+/// Default connection pool size setting.
 pub const DEFAULT_POOL_SIZE: usize = 4;
 
+/// Configuration for one Vereteno instance.
+///
+/// Use [`Config::default`] to obtain the standard settings.
+/// Call [`Config::validate`] to check supported configuration
+/// invariants before starting the service.
+///
+/// The custom [`std::fmt::Debug`] implementation redacts the secret.
+/// Cloning this structure also clones any configured secret.
+///
+/// # Example
+///
+/// ```
+/// use vereteno::Config;
+///
+/// let config = Config {
+///     port: 0,
+///     ..Config::default()
+/// };
+///
+/// assert_eq!(config.port, 0);
+/// assert!(config.validate().is_ok());
+/// ```
 #[derive(Clone)]
 pub struct Config {
+    /// IP address on which to bind the listener.
     pub host: IpAddr,
+    /// Listener port. Zero requests an operating-system-assigned port.
     pub port: u16,
+    /// Optional 32-character hexadecimal secret. Generated at startup when absent.
     pub secret: Option<String>,
+    /// Configured datacenter address overrides.
     pub dc_redirects: BTreeMap<i32, Ipv4Addr>,
+    /// Requested buffer size in KiB. Must be greater than zero.
     pub buffer_kb: usize,
+    /// Configured connection pool size.
     pub pool_size: usize,
+    /// Cloudflare fallback configuration flag.
     pub fallback_cloudflare: bool,
+    /// Configured Cloudflare domain names.
     pub cloudflare_domains: Vec<String>,
+    /// Configured worker domain names.
     pub cloudflare_worker_domains: Vec<String>,
+    /// HTTP/2 media configuration flag.
     pub http2_media: bool,
+    /// Secure mode configuration flag.
     pub secure: bool,
+    /// Optional domain associated with the Fake TLS feature.
     pub fake_tls_domain: Option<String>,
+    /// Whether test datacenter selection is requested.
     pub force_test_dc: bool,
+    /// PROXY protocol configuration flag.
     pub proxy_protocol: bool,
+    /// TCP fallback configuration flag.
     pub tcp_fallback: bool,
+    /// Verbose diagnostics configuration flag.
     pub verbose: bool,
     /// Port of the Telegram DC WebSocket endpoint. `None` = 443. Meant for
     /// tests and debugging against a local stand-in for Telegram.
@@ -73,6 +124,19 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Validate the configured secret and buffer size.
+    ///
+    /// This operation does not open sockets or perform network I/O.
+    /// Additional startup checks may still fail after validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ConfigError::InvalidSecret`] through
+    /// [`crate::Error::Config`] if a supplied secret is not exactly
+    /// 32 ASCII hexadecimal characters.
+    ///
+    /// Returns [`crate::ConfigError::ZeroBufferSize`] through
+    /// [`crate::Error::Config`] if the buffer size is zero.
     pub fn validate(&self) -> crate::Result<()> {
         if let Some(s) = &self.secret {
             if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -86,7 +150,11 @@ impl Config {
     }
 }
 
-pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+/// Decode a string as pairs of hexadecimal digits.
+///
+/// Returns `None` when a pair cannot be parsed or the input
+/// has an odd byte length.
+pub(crate) fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }

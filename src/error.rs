@@ -1,25 +1,40 @@
+//! Public error types for configuration and runtime startup.
+//!
+//! Match error variants directly instead of depending on display
+//! strings. Both enums are non-exhaustive.
 
 use thiserror::Error;
 
+/// A configuration validation or feature availability error.
+///
+/// These errors do not contain the supplied secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// The supplied secret is not exactly 32 ASCII hexadecimal characters.
     #[error("secret must be 32 hex chars")]
     InvalidSecret,
 
+    /// The configured buffer size is zero.
     #[error("buffer_kb must be > 0")]
     ZeroBufferSize,
 
+    /// A requested Cargo feature is missing from this build.
     #[error("built without the {0} feature")]
     MissingFeature(&'static str),
 }
 
+/// Top-level error returned by the public library API.
+///
+/// The original configuration or I/O error is preserved.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Configuration validation or feature selection failed.
     #[error("invalid config: {0}")]
     Config(#[from] ConfigError),
 
+    /// An underlying I/O operation failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -348,12 +348,12 @@ async fn drain<C: AsyncRead + Unpin>(stream: &mut C) {
 mod tests {
     use super::*;
     use crate::dc::TcpTargets;
-    use std::net::SocketAddr;
     use crate::mtproto::testutil::{dc_ciphers, test_client};
     use crate::mtproto::PROTO_TAG_INTERMEDIATE;
     use crate::ws::testutil::{ws_pair, ws_pair_failing_writes};
     use crate::ws::{read_frame, OP_BINARY};
     use ctr::cipher::StreamCipher;
+    use std::net::SocketAddr;
     use tokio::io::duplex;
     use tokio::net::TcpListener;
 

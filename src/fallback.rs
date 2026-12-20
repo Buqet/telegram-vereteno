@@ -187,7 +187,10 @@ mod tests {
     #[test]
     fn test_dcs_use_their_own_table() {
         let fb = Fallback::new(Some(TcpTargets::official()));
-        assert_eq!(fb.dst(2, false), Some("149.154.167.51:443".parse().unwrap()));
+        assert_eq!(
+            fb.dst(2, false),
+            Some("149.154.167.51:443".parse().unwrap())
+        );
         assert_eq!(fb.dst(2, true), Some("149.154.167.40:443".parse().unwrap()));
         assert_eq!(
             fb.dst(203, false),

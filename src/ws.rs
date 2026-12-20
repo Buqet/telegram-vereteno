@@ -130,6 +130,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
     })
 }
 
+#[cfg(test)]
 pub fn parse_close(payload: &[u8]) -> (Option<u16>, String) {
     if payload.len() < 2 {
         return (None, String::new());
@@ -148,6 +149,7 @@ pub struct WebSocket<S> {
 }
 
 impl<S: AsyncStream> WebSocket<S> {
+    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         self.closed
     }

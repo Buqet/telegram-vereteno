@@ -1,3 +1,8 @@
+//! Asynchronous service startup and instance lifecycle management.
+//!
+//! The main entry point is [`start()`]. A successful startup returns
+//! a [`Handle`] that owns the instance control interface.
+
 use crate::config::{decode_hex, Config};
 use crate::dc::TcpTargets;
 use crate::fallback::Fallback;
@@ -20,6 +25,17 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Breathing room after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
+/// Control handle for a running Vereteno instance.
+///
+/// Retain this value while the instance should remain active.
+/// Call [`Handle::stop`] to request shutdown and await the listener task.
+///
+/// Dropping the handle does not wait for shutdown completion.
+///
+/// # Sensitive data
+///
+/// The instance secret and connection links are available through
+/// explicit accessors. Treat both as sensitive information.
 #[must_use = "keep the handle alive or call stop().await"]
 pub struct Handle {
     local_addr: SocketAddr,
@@ -31,18 +47,33 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Return the actual local address of the listener.
+    ///
+    /// This includes the assigned port when [`crate::Config::port`]
+    /// was set to zero.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// Return the effective instance secret.
+    ///
+    /// This value is sensitive. Avoid including it in diagnostic
+    /// logs, crash reports or public screenshots.
     pub fn secret(&self) -> &str {
         &self.secret
     }
 
+    /// Return the generated connection links for this instance.
+    ///
+    /// These links may contain sensitive connection information.
     pub fn links(&self) -> &[String] {
         &self.links
     }
 
+    /// Return a snapshot of this instance's runtime counters.
+    ///
+    /// The returned value is independent of future counter updates.
+    /// Individual counters are sampled independently.
     pub fn stats(&self) -> Stats {
         self.counters.snapshot()
     }
@@ -60,6 +91,26 @@ impl Handle {
     }
 }
 
+/// Start a new Vereteno instance using the supplied configuration.
+///
+/// The configuration is validated before the listener is created.
+/// A secret is generated when no explicit secret is configured.
+///
+/// Call this function within a Tokio runtime with I/O and timer
+/// support. Keep the returned [`Handle`] alive for the lifetime
+/// of the service.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Config`] when configuration validation
+/// fails or a required optional feature is unavailable.
+///
+/// Returns [`crate::Error::Io`] if the listener cannot be bound
+/// or its local address cannot be obtained.
+///
+/// # Panics
+///
+/// Tokio operations may panic when called outside a suitable runtime.
 pub async fn start(cfg: Config) -> crate::Result<Handle> {
     cfg.validate()?;
     let secret_hex = cfg.secret.clone().unwrap_or_else(random_secret);

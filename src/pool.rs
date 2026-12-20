@@ -88,6 +88,7 @@ fn is_stale(conn: &mut Conn, created: Instant, now: Instant) -> bool {
 }
 
 impl WsPool {
+    #[cfg(test)]
     pub fn new(pool_size: usize, dc_targets: BTreeMap<i32, Ipv4Addr>) -> Self {
         Self::with_net(pool_size, dc_targets, NetOpts::default(), Arc::default())
     }
