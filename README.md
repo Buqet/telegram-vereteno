@@ -11,6 +11,7 @@
 - [Использование](#использование)
 - [Конфигурация](#конфигурация)
 - [Тестирование](#тестирование)
+- [Бенчмарки](#бенчмарки)
 - [Лицензия](#лицензия)
 - [Вклад](#вклад)
 
@@ -165,6 +166,49 @@ cargo test
 ```
 
 Проект включает тесты для конфигурации, CLI-интерфейса и других компонентов.
+
+---
+
+## Бенчмарки
+
+Проект содержит набор бенчмарков (на базе Criterion) для ключевых операций: конфигурации, ошибок и статистики. Запуск:
+
+```bash
+cargo bench
+```
+
+### Ключевые показатели (release)
+
+| Бенчмарк | v0.1.0 |
+|---|---|
+| `config/default` | ~261 ns | 
+| `config/clone` | ~298 ns | 
+| `config/clone_with_secret` | ~339 ns | 
+| `config/validate_default` | ~3.2 ns | 
+| `config/validate_valid_secret` | ~50 ns | 
+| `config/validate_uppercase_secret` | ~51 ns |
+| `config/validate_short_secret` | ~2.8 ns |
+| `config/validate_invalid_hex` | ~50 ns | 
+| `config/validate_zero_buffer` | ~3.4 ns | 
+| `config/validate_zero_pool` | ~3.4 ns | 
+| `config/debug_redacted` | ~3.8 µs | 
+| `errors/config_display` | ~79 ns |
+| `errors/config_debug` | ~87 ns | 
+| `errors/config_to_error` | ~2.1 ns | 
+| `errors/error_display` | ~417 ns | 
+| `errors/error_source` | ~9.4 ns | 
+| `errors/io_display` | ~191 ns |
+| `stats/default` | ~3.5 ns | 
+| `stats/copy` | ~12.6 ns | 
+| `stats/equality` | ~8.7 ns | 
+| `stats/summary_empty` | ~951 ns | 
+| `stats/summary_typical` | ~1.65 µs | 
+| `stats/summary_large` | ~2.29 µs | 
+| `stats/summary_maximum` | ~2.13 µs | 
+| `stats/debug` | ~1.41 µs | 
+| `stats/byte_counters_available` | ~2.7 ns |
+
+> **Интерпретация.** Валидация конфигурации занимает единицы–десятки наносекунд, что позволяет использовать её в горячем пути без заметных накладных расходов. Клонирование конфигурации и сводная статистика ожидаемо дороже, но остаются в пределах наносекунд/микросекунд. `stats/summary_*` демонстрируют предсказуемое масштабирование при росте объёма данных.
 
 ---
 
