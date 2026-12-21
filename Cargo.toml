@@ -96,18 +96,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
-
-[dev-dependencies]
-criterion = { version = "0.5.1", features = ["html_reports"] }
-
-[[bench]]
-name = "config"
-harness = false
-
-[[bench]]
-name = "stats"
-harness = false
-
-[[bench]]
-name = "errors"
-harness = false
