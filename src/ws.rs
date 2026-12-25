@@ -61,11 +61,22 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mut chunks = data.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        for (byte, mask_byte) in chunk.iter_mut().zip(mask) {
+            *byte ^= mask_byte;
+        }
+    }
+    for (byte, mask_byte) in chunks.into_remainder().iter_mut().zip(mask) {
+        *byte ^= mask_byte;
+    }
+}
+
 pub fn xor_mask(data: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    data.iter()
-        .enumerate()
-        .map(|(i, b)| b ^ mask[i % 4])
-        .collect()
+    let mut output = data.to_vec();
+    xor_mask_in_place(&mut output, mask);
+    output
 }
 
 pub fn build_frame(opcode: u8, data: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
@@ -85,7 +96,9 @@ pub fn build_frame(opcode: u8, data: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
     match mask {
         Some(key) => {
             out.extend_from_slice(&key);
-            out.extend_from_slice(&xor_mask(data, key));
+            let payload_start = out.len();
+            out.extend_from_slice(data);
+            xor_mask_in_place(&mut out[payload_start..], key);
         }
         None => out.extend_from_slice(data),
     }
@@ -121,7 +134,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
     let mut payload = vec![0u8; len as usize];
     r.read_exact(&mut payload).await?;
     if masked {
-        payload = xor_mask(&payload, mask);
+        xor_mask_in_place(&mut payload, mask);
     }
     Ok(Frame {
         fin,
