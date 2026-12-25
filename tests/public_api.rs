@@ -116,9 +116,9 @@ fn public_config_debug_redacts_secret() {
 }
 
 #[test]
-fn public_validation_reports_zero_buffer() {
+fn public_validation_reports_invalid_secret() {
     let config = Config {
-        buffer_kb: 0,
+        secret: Some("invalid".into()),
         ..Config::default()
     };
 
@@ -126,7 +126,7 @@ fn public_validation_reports_zero_buffer() {
 
     assert!(matches!(
         result,
-        Err(Error::Config(ConfigError::ZeroBufferSize))
+        Err(Error::Config(ConfigError::InvalidSecret))
     ));
 }
 
@@ -211,7 +211,7 @@ fn public_handle_method_signatures() {
 async fn invalid_configuration_is_rejected_before_startup() {
     let config = Config {
         port: 0,
-        buffer_kb: 0,
+        secret: Some("invalid".into()),
         ..Config::default()
     };
 
@@ -221,7 +221,7 @@ async fn invalid_configuration_is_rejected_before_startup() {
 
     assert!(matches!(
         result,
-        Err(Error::Config(ConfigError::ZeroBufferSize))
+        Err(Error::Config(ConfigError::InvalidSecret))
     ));
 }
 

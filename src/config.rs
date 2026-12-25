@@ -54,7 +54,7 @@ pub struct Config {
     pub secret: Option<String>,
     /// Configured datacenter address overrides.
     pub dc_redirects: BTreeMap<i32, Ipv4Addr>,
-    /// Requested buffer size in KiB. Must be greater than zero.
+    /// Socket buffer size in KiB; `0` keeps the OS defaults (autotuning).
     pub buffer_kb: usize,
     /// Configured connection pool size.
     pub pool_size: usize,
@@ -124,7 +124,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Validate the configured secret and buffer size.
+    /// Validate the configured secret.
     ///
     /// This operation does not open sockets or perform network I/O.
     /// Additional startup checks may still fail after validation.
@@ -134,17 +134,11 @@ impl Config {
     /// Returns [`crate::ConfigError::InvalidSecret`] through
     /// [`crate::Error::Config`] if a supplied secret is not exactly
     /// 32 ASCII hexadecimal characters.
-    ///
-    /// Returns [`crate::ConfigError::ZeroBufferSize`] through
-    /// [`crate::Error::Config`] if the buffer size is zero.
     pub fn validate(&self) -> crate::Result<()> {
         if let Some(s) = &self.secret {
             if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(crate::ConfigError::InvalidSecret.into());
             }
-        }
-        if self.buffer_kb == 0 {
-            return Err(crate::ConfigError::ZeroBufferSize.into());
         }
         Ok(())
     }
@@ -259,12 +253,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_buffer_is_rejected() {
+    fn zero_buffer_is_allowed() {
         let cfg = Config {
             buffer_kb: 0,
             ..Config::default()
         };
-        assert!(cfg.validate().is_err());
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

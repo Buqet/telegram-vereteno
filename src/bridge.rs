@@ -473,6 +473,95 @@ mod tests {
         assert!(rest.is_empty());
     }
 
+    const WS_TOTAL: usize = 64 * 1024 * 1024;
+    const WS_CHUNK: usize = 64 * 1024;
+
+    fn report(name: &str, elapsed: Duration) {
+        let mbps = WS_TOTAL as f64 * 8.0 / elapsed.as_secs_f64() / 1_000_000.0;
+        eprintln!("throughput: {name}; Mbit/s={mbps:.2}");
+    }
+
+    async fn ws_bench_setup() -> (
+        crate::mtproto::testutil::TestClient,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        [u8; 64],
+        tokio::task::JoinHandle<Result<(), WsError>>,
+    ) {
+        let secret = [7u8; 16];
+        let client = test_client(&secret, PROTO_TAG_INTERMEDIATE, 2);
+        let parsed = parse_client_init(&client.handshake, &secret).expect("valid init");
+        let relay_init = generate_relay_init(parsed.proto_tag, 2);
+        let crypto = build_crypto_ctx(&parsed.prekey_and_iv, &secret, &relay_init);
+        let (ws, mut server) = crate::ws::testutil::ws_pair().await;
+        let relay = WsRelay::start(ws, &relay_init).await.unwrap();
+        let init = crate::ws::read_frame(&mut server).await.unwrap().payload;
+        assert_eq!(init, relay_init);
+        let (client_io, proxy_side) = duplex(1024 * 1024);
+        let task = tokio::spawn(bridge_ws(
+            proxy_side,
+            relay,
+            crypto,
+            MsgSplitter::new(Framing::Intermediate),
+            Arc::default(),
+        ));
+        (client, client_io, server, relay_init, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "throughput benchmark"]
+    async fn bridge_ws_upload_throughput() {
+        let (mut client, mut client_io, mut server, _, task) = ws_bench_setup().await;
+        // One intermediate-framed packet per chunk, so the splitter does real work.
+        let mut packet = vec![0x5Au8; WS_CHUNK];
+        packet[..4].copy_from_slice(&((WS_CHUNK - 4) as u32).to_le_bytes());
+
+        let started = std::time::Instant::now();
+        let writer = tokio::spawn(async move {
+            for _ in 0..WS_TOTAL / WS_CHUNK {
+                let mut data = packet.clone();
+                client.enc.apply_keystream(&mut data);
+                client_io.write_all(&data).await.unwrap();
+            }
+            client_io
+        });
+        let mut received = 0;
+        while received < WS_TOTAL {
+            received += crate::ws::read_frame(&mut server).await.unwrap().payload.len();
+        }
+        report("bridge_ws upload", started.elapsed());
+        assert_eq!(received, WS_TOTAL);
+        drop(writer.await.unwrap());
+        drop(server);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "throughput benchmark"]
+    async fn bridge_ws_download_throughput() {
+        let (_client, mut client_io, mut server, _, task) = ws_bench_setup().await;
+        let frame = crate::ws::build_frame(crate::ws::OP_BINARY, &vec![0x5Au8; WS_CHUNK], None);
+
+        let started = std::time::Instant::now();
+        let writer = tokio::spawn(async move {
+            for _ in 0..WS_TOTAL / WS_CHUNK {
+                server.write_all(&frame).await.unwrap();
+            }
+            server
+        });
+        let mut buf = vec![0u8; WS_CHUNK];
+        let mut received = 0;
+        while received < WS_TOTAL {
+            let n = client_io.read(&mut buf).await.unwrap();
+            assert!(n > 0, "bridge closed early");
+            received += n;
+        }
+        report("bridge_ws download", started.elapsed());
+        drop(writer.await.unwrap());
+        drop(client_io);
+        task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn abridged_splits_two_packets() {
         let mut bytes = vec![0x02u8];

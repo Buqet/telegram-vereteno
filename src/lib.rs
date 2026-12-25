@@ -75,13 +75,13 @@
 //! use vereteno::{Config, ConfigError, Error};
 //!
 //! let config = Config {
-//!     buffer_kb: 0,
+//!     secret: Some("invalid".into()),
 //!     ..Config::default()
 //! };
 //!
 //! assert!(matches!(
 //!     config.validate(),
-//!     Err(Error::Config(ConfigError::ZeroBufferSize))
+//!     Err(Error::Config(ConfigError::InvalidSecret))
 //! ));
 //! ```
 //!
