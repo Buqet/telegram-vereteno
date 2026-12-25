@@ -462,9 +462,9 @@ impl ServerCertVerifier for ChainOnlyVerifier {
             .0
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
         {
-            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)) => {
-                Ok(ServerCertVerified::assertion())
-            }
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
             other => other,
         }
     }
@@ -655,6 +655,72 @@ mod tests {
     use super::testutil::ws_pair;
     use super::*;
     use tokio::io::duplex;
+
+    /// Self-signed test CA and a `real.example` leaf it issued (public
+    /// certificates only, valid for 100 years).
+    const TEST_CA: &str =
+        "MIIBjTCCATOgAwIBAgIULvrs7uOakfKkzpCwWALrg3f0KKswCgYIKoZIzj0EAwIwGzEZMBcGA1UE\
+        AwwQVmVyZXRlbm8gdGVzdCBDQTAgFw0yNjEyMjUyMTI0NTRaGA8yMTI2MTIwMTIxMjQ1NFowGzEZ\
+        MBcGA1UEAwwQVmVyZXRlbm8gdGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNIsCx9t\
+        5OT3Xy6O11lYnLOVPy9SViEkynt9GHNvailjEF+iqOpn9VzRDLg5H9wQUMmCOMb/GpuMn9Pe0oD6\
+        fMKjUzBRMB0GA1UdDgQWBBTUYCPqpE3ujwdBME7Wm2Pm8WVIITAfBgNVHSMEGDAWgBTUYCPqpE3u\
+        jwdBME7Wm2Pm8WVIITAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIFNY5zo3sjn1\
+        U5pNZz/cZuC18KQo6Fa2Zh/YNCqurAunAiEAlbHQUZz3Ayh4l4VeJWp4uNunovjCwHJo7BXcQD4e\
+        jpU=";
+    const TEST_LEAF: &str =
+        "MIIBsDCCAVegAwIBAgIUbOIBH2RxR13YMGsGEfasZbOZRgAwCgYIKoZIzj0EAwIwGzEZMBcGA1UE\
+        AwwQVmVyZXRlbm8gdGVzdCBDQTAgFw0yNjEyMjUyMTI0NTRaGA8yMTI2MTIwMTIxMjQ1NFowFzEV\
+        MBMGA1UEAwwMcmVhbC5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7g32kG7aal4+\
+        V5HJrs8XVajsn1sp7w07qN6OmNE9LnK6gNaScTINa2D4NrWhCKY0A1v9G6H2nO1C+GN7ZEAV86N7\
+        MHkwFwYDVR0RBBAwDoIMcmVhbC5leGFtcGxlMAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUH\
+        AwEwHQYDVR0OBBYEFIj+u2Ic3bB5GZP1SWqGLYD92oYtMB8GA1UdIwQYMBaAFNRgI+qkTe6PB0Ew\
+        TtabY+bxZUghMAoGCCqGSM49BAMCA0cAMEQCIB5RAU9BFs9DChZfFqMVTSO+cybjchnDV+pg+6X7\
+        +5frAiBb4WwpQtxfzDU20F11gFBNrqDvYpaLvcCBYuUqmw/74A==";
+
+    fn der(b64: &str) -> CertificateDer<'static> {
+        CertificateDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+    }
+
+    fn chain_only_verify(trusted_ca: bool, name: &str) -> bool {
+        let mut roots = rustls::RootCertStore::empty();
+        if trusted_ca {
+            roots.add(der(TEST_CA)).unwrap();
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+        ChainOnlyVerifier(inner)
+            .verify_server_cert(
+                &der(TEST_LEAF),
+                &[],
+                &ServerName::try_from(name).unwrap(),
+                &[],
+                // Fixed instant inside the test certificates' validity.
+                UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000)),
+            )
+            .is_ok()
+    }
+
+    #[test]
+    fn fronting_accepts_a_trusted_chain_under_another_name() {
+        assert!(chain_only_verify(true, "real.example"));
+        assert!(chain_only_verify(true, "front.example"));
+    }
+
+    #[test]
+    fn fronting_still_rejects_an_untrusted_chain() {
+        assert!(!chain_only_verify(false, "real.example"));
+        assert!(!chain_only_verify(false, "front.example"));
+    }
 
     #[tokio::test]
     async fn probe_idle_connection_is_alive_and_repeatable() {

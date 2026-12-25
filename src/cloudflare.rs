@@ -104,7 +104,7 @@ impl CloudflareWsEndpoint {
         ws::connect(&ws::ConnectOptions {
             connect_host: &self.host,
             domain: &self.host,
-            sni: Some(&self.host),
+            sni: None,
             path: &self.path,
             secure: true,
             port: None,

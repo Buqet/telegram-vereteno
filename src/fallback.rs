@@ -88,8 +88,17 @@ struct BackoffState {
     retry_after: HashMap<SocketAddr, Instant>,
 }
 
-/// Remembers failed TCP destinations. While one is cooling down, or while
-/// another session is already connecting to it, further attempts are skipped.
+impl BackoffState {
+    fn cooling(&self, dst: SocketAddr) -> bool {
+        self.retry_after
+            .get(&dst)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+}
+
+/// Remembers failed TCP destinations. While one is cooling down, attempts are
+/// skipped; after that, one session at a time probes it until a connect
+/// succeeds. Destinations with no recent failure take parallel connects.
 #[derive(Default)]
 pub struct TcpBackoff {
     state: Mutex<BackoffState>,
@@ -102,7 +111,7 @@ pub fn backoff_delay(failures: u32) -> Duration {
     (TCP_BACKOFF_INITIAL * 2u32.pow(exp)).min(TCP_BACKOFF_MAX)
 }
 
-/// Marks a destination as being connected to; clears the mark on drop, so
+/// Marks a failed destination as being probed; clears the mark on drop, so
 /// a session aborted mid-connect does not block the destination forever.
 struct Connecting<'a> {
     backoff: &'a TcpBackoff,
@@ -121,21 +130,24 @@ impl TcpBackoff {
     }
 
     /// Open a TCP connection to `dst`. `None` if the destination is cooling
-    /// down, busy, or the attempt failed.
+    /// down, already being probed, or the attempt failed.
     pub async fn connect(&self, dst: SocketAddr, net: &NetOpts, peer: &str) -> Option<TcpStream> {
-        {
+        let _probe = {
             let mut st = self.lock();
-            let cooling = st
-                .retry_after
-                .get(&dst)
-                .is_some_and(|until| Instant::now() < *until);
-            if cooling || st.connecting.contains(&dst) {
-                tracing::debug!("[{peer}] TCP fallback to {dst} skipped (backoff or connecting)");
+            if st.cooling(dst) {
+                tracing::debug!("[{peer}] TCP fallback to {dst} skipped (backoff)");
                 return None;
             }
-            st.connecting.insert(dst);
-        }
-        let _busy = Connecting { backoff: self, dst };
+            if st.failures.contains_key(&dst) {
+                if !st.connecting.insert(dst) {
+                    tracing::debug!("[{peer}] TCP fallback to {dst} skipped (probe in progress)");
+                    return None;
+                }
+                Some(Connecting { backoff: self, dst })
+            } else {
+                None
+            }
+        };
 
         let attempt = async {
             let stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(dst))
@@ -155,6 +167,11 @@ impl TcpBackoff {
                 Some(stream)
             }
             Err(e) => {
+                // Parallel connects that fail together count as one failure,
+                // otherwise a single outage would jump to the longest delay.
+                if st.cooling(dst) {
+                    return None;
+                }
                 let failures = st.failures.entry(dst).or_insert(0);
                 *failures += 1;
                 let delay = backoff_delay(*failures);
@@ -215,6 +232,56 @@ mod tests {
         let (_accepted, _) = listener.accept().await.unwrap();
         let st = backoff.lock();
         assert!(st.retry_after.is_empty() && st.connecting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn healthy_destination_takes_parallel_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let backoff = TcpBackoff::default();
+        let net = NetOpts::default();
+        let (a, b, c) = tokio::join!(
+            backoff.connect(dst, &net, "1"),
+            backoff.connect(dst, &net, "2"),
+            backoff.connect(dst, &net, "3"),
+        );
+        assert!(a.is_some() && b.is_some() && c.is_some());
+    }
+
+    #[tokio::test]
+    async fn previously_failed_destination_is_probed_by_one_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let backoff = TcpBackoff::default();
+        let net = NetOpts::default();
+        // Failed before, cool-down already over.
+        backoff.lock().failures.insert(dst, 1);
+        let (a, b) = tokio::join!(
+            backoff.connect(dst, &net, "1"),
+            backoff.connect(dst, &net, "2"),
+        );
+        assert!(a.is_some() != b.is_some());
+        // The probe succeeded, so the destination is healthy again.
+        assert!(backoff.lock().failures.is_empty());
+        assert!(backoff.lock().connecting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_failures_count_once() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let backoff = TcpBackoff::default();
+        let net = NetOpts::default();
+        let (a, b, c) = tokio::join!(
+            backoff.connect(dst, &net, "1"),
+            backoff.connect(dst, &net, "2"),
+            backoff.connect(dst, &net, "3"),
+        );
+        assert!(a.is_none() && b.is_none() && c.is_none());
+        assert_eq!(backoff.lock().failures[&dst], 1);
     }
 
     #[tokio::test]

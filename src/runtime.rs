@@ -233,17 +233,17 @@ fn link_host(addr: SocketAddr) -> String {
 
 fn build_links(cfg: &Config, addr: SocketAddr, secret_hex: &str) -> Vec<String> {
     let base = format!("tg://proxy?server={}&port={}", link_host(addr), addr.port());
-    let mut links = Vec::new();
-    if cfg.secure {
-        links.push(format!("{base}&secret=dd{secret_hex}"));
-    } else {
-        links.push(format!("{base}&secret={secret_hex}"));
-    }
-    if let Some(domain) = cfg.fake_tls_domain.as_deref() {
-        let domain_hex: String = domain.bytes().map(|b| format!("{b:02x}")).collect();
-        links.push(format!("{base}&secret=ee{secret_hex}{domain_hex}"));
-    }
-    links
+    // With Fake TLS on, the server redirects anything that is not TLS, so a
+    // plain or `dd` link would not connect.
+    let secret = match cfg.fake_tls_domain.as_deref() {
+        Some(domain) => {
+            let domain_hex: String = domain.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("ee{secret_hex}{domain_hex}")
+        }
+        None if cfg.secure => format!("dd{secret_hex}"),
+        None => secret_hex.to_string(),
+    };
+    vec![format!("{base}&secret={secret}")]
 }
 
 #[cfg(test)]
@@ -352,21 +352,34 @@ mod tests {
         }
     }
 
+    fn links_for(cfg: &Config) -> Vec<String> {
+        let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
+        build_links(cfg, addr, "00112233445566778899aabbccddeeff")
+    }
+
     #[test]
-    fn links_cover_secure_and_fake_tls() {
+    fn link_without_fake_tls_follows_the_secure_flag() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            links_for(&cfg),
+            ["tg://proxy?server=127.0.0.1&port=1443&secret=dd00112233445566778899aabbccddeeff"]
+        );
+        cfg.secure = false;
+        assert_eq!(
+            links_for(&cfg),
+            ["tg://proxy?server=127.0.0.1&port=1443&secret=00112233445566778899aabbccddeeff"]
+        );
+    }
+
+    #[test]
+    fn fake_tls_offers_only_the_ee_link() {
         let cfg = Config {
             fake_tls_domain: Some("a.io".into()),
             ..Config::default()
         };
-        let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
-        let links = build_links(&cfg, addr, "00112233445566778899aabbccddeeff");
         assert_eq!(
-            links[0],
-            "tg://proxy?server=127.0.0.1&port=1443&secret=dd00112233445566778899aabbccddeeff"
-        );
-        assert_eq!(
-            links[1],
-            "tg://proxy?server=127.0.0.1&port=1443&secret=ee00112233445566778899aabbccddeeff612e696f"
+            links_for(&cfg),
+            ["tg://proxy?server=127.0.0.1&port=1443&secret=ee00112233445566778899aabbccddeeff612e696f"]
         );
     }
 }
