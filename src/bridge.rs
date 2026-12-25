@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(parts, vec![zero.to_vec()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "throughput benchmark; run with cargo test --release bridge_tcp_upload_throughput -- --ignored --nocapture"]
     async fn bridge_tcp_upload_throughput() {
         use std::time::Instant;
