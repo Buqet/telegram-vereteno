@@ -504,4 +504,78 @@ mod tests {
         let parts = s.split(&zero, &zero);
         assert_eq!(parts, vec![zero.to_vec()]);
     }
+
+    #[tokio::test]
+    #[ignore = "throughput benchmark; run with cargo test --release bridge_tcp_upload_throughput -- --ignored --nocapture"]
+    async fn bridge_tcp_upload_throughput() {
+        use std::time::Instant;
+
+        const TOTAL_BYTES: usize = 64 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const DUPLEX_CAPACITY: usize = 1024 * 1024;
+
+        let secret = [7u8; 16];
+        let mut client = test_client(&secret, PROTO_TAG_INTERMEDIATE, 2);
+        let parsed = parse_client_init(&client.handshake, &secret).expect("valid init");
+        let relay_init = generate_relay_init(parsed.proto_tag, 2);
+        let crypto = build_crypto_ctx(&parsed.prekey_and_iv, &secret, &relay_init);
+
+        let (mut client_io, proxy_client_side) = duplex(DUPLEX_CAPACITY);
+        let (proxy_dc_side, mut dc_io) = duplex(DUPLEX_CAPACITY);
+        let init = relay_init.to_vec();
+        let bridge_task = tokio::spawn(async move {
+            bridge_tcp(
+                proxy_client_side,
+                proxy_dc_side,
+                &init,
+                crypto,
+                Arc::default(),
+            )
+            .await
+        });
+
+        let mut got_init = [0u8; 64];
+        dc_io.read_exact(&mut got_init).await.unwrap();
+        assert_eq!(got_init, relay_init);
+        let (mut dc_dec, _) = dc_ciphers(&got_init);
+
+        let writer = tokio::spawn(async move {
+            let mut payload = vec![0x5Au8; CHUNK_BYTES];
+            let started = Instant::now();
+            let mut sent = 0;
+            while sent < TOTAL_BYTES {
+                let n = (TOTAL_BYTES - sent).min(CHUNK_BYTES);
+                payload[..n].fill(0x5A);
+                client.enc.apply_keystream(&mut payload[..n]);
+                client_io.write_all(&payload[..n]).await.unwrap();
+                sent += n;
+            }
+            client_io.shutdown().await.unwrap();
+            started
+        });
+
+        let started = Instant::now();
+        let mut received = 0usize;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        while received < TOTAL_BYTES {
+            let n = dc_io.read(&mut buf).await.unwrap();
+            assert!(n > 0, "bridge closed before benchmark payload completed");
+            dc_dec.apply_keystream(&mut buf[..n]);
+            assert!(buf[..n].iter().all(|byte| *byte == 0x5A));
+            received += n;
+        }
+        let elapsed = started.elapsed();
+        let writer_started = writer.await.unwrap();
+        let writer_elapsed = writer_started.elapsed();
+        dc_io.shutdown().await.unwrap();
+        bridge_task.await.unwrap().unwrap();
+
+        let mib_s = received as f64 / elapsed.as_secs_f64() / 1024.0 / 1024.0;
+        let mbps = received as f64 / elapsed.as_secs_f64() / 1_000_000.0 * 8.0;
+        eprintln!(
+            "throughput: bridge_tcp upload; bytes={received}; elapsed_ms={}; writer_elapsed_ms={}; MiB/s={mib_s:.2}; Mbit/s={mbps:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            writer_elapsed.as_secs_f64() * 1000.0,
+        );
+    }
 }

@@ -177,6 +177,19 @@ cargo test
 cargo bench
 ```
 
+Для измерения пропускной способности полного TCP bridge-пути с шифрованием и
+backpressure используется отдельный benchmark-тест:
+
+```bash
+cargo test --release bridge_tcp_upload_throughput -- --ignored --nocapture
+```
+
+Тест передаёт 64 MiB через `bridge_tcp` по in-memory duplex-соединениям,
+проверяет расшифрованные данные на стороне DC и печатает скорость в MiB/s и
+Mbit/s. Это локальный benchmark ядра без внешней сети и без подключения к
+реальному Telegram DC; сетевые результаты зависят от CPU, ОС и MTProto/WebSocket
+маршрута.
+
 ### Ключевые показатели (release)
 
 | Бенчмарк | v0.1.0 |
